@@ -268,7 +268,7 @@ set -e
 #
 # ==============================================================================
 
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.1.1"
 
 # --- Configuration ---
 
@@ -328,8 +328,8 @@ CLEANUP_DOCS_URL="https://docs.mosaico.dev/config/cleanup"
 # The supervised container below would then stay dead after every boot, so an
 # interval has to be supplied.
 CLEANUP_DEFAULT_INTERVAL_SECONDS="86400"
-LOG_FILE="/tmp/mosaico-install-$(id -u).log"
-: > "$LOG_FILE" 2>/dev/null || LOG_FILE="$(mktemp -t mosaico-install.XXXXXX)"
+# Set by setup_log, once the arguments are parsed.
+LOG_FILE=""
 
 UNINSTALL=0
 DRY_RUN="${DRY_RUN:-}"
@@ -1552,6 +1552,21 @@ setup_sh_c() {
 	fi
 }
 
+# The log records every command run as root, with its output. mktemp creates it
+# 0600, owned by whoever runs this script, under a name nobody can predict: a fixed
+# path in /tmp can be created beforehand by another local user, with permissions of
+# their choosing, or be a symlink to a file of yours. Called after parse_args, so
+# that --help leaves nothing behind.
+setup_log() {
+	LOG_FILE="$(umask 077 && mktemp "${TMPDIR:-/tmp}/mosaico-install.XXXXXX" 2>/dev/null)" ||
+		fatal "could not create a log file in ${TMPDIR:-/tmp}."
+
+	# Where 1.1.0 and older logged, world-readable, with the generated database
+	# password and the master API key in the command lines. Nothing writes there any
+	# more, and rm unlinks a symlink rather than following it.
+	is_dry_run || rm -f "/tmp/mosaico-install-$(id -u).log"
+}
+
 as_root() {
 	if is_dry_run; then
 		echo "  ${DIM}(dry-run)${RESET} $*"
@@ -1925,6 +1940,16 @@ install_tls_material() {
 	as_root "install -m 600 '$TLS_KEY' $TLS_DIR/key.pem"
 }
 
+# write_secret_file <path> <value>
+#
+# The value goes in on stdin, like the heredocs that write the environment files,
+# and never onto the command line: as_root writes that to the log, and `sudo sh -c`
+# exposes it in the process list and in sudo's own log. The pipe runs as_root in a
+# subshell, whose exit would not stop the script, hence the explicit one.
+write_secret_file() {
+	printf '%s' "$2" | as_root "umask 077 && cat > '$1'" || exit 1
+}
+
 # Reads a secret from disk when it already exists, otherwise generates it and
 # persists it with 0600 permissions. Secrets never reach the terminal or the log.
 read_or_create_secret() {
@@ -1937,7 +1962,7 @@ read_or_create_secret() {
 	fi
 
 	_value="$($_generator)"
-	as_root "umask 077 && printf '%s' '$_value' > '$_file'"
+	write_secret_file "$_file" "$_value"
 	printf '%s' "$_value"
 }
 
@@ -2517,7 +2542,7 @@ create_master_api_key() {
 		exit 1
 	fi
 
-	as_root "umask 077 && printf '%s' '$MASTER_API_KEY' > '$SECRETS_DIR/master_api_key'"
+	write_secret_file "$SECRETS_DIR/master_api_key" "$MASTER_API_KEY"
 	step_ok "Done"
 }
 
@@ -2733,6 +2758,8 @@ print_success() {
 	fi
 	echo
 	echo "  Documentation: ${BRAND}$DOCS_URL${RESET}"
+	# Named here because its path changes on every run.
+	echo "  ${DIM}Installation log: $LOG_FILE${RESET}"
 	echo
 }
 
@@ -2800,6 +2827,7 @@ do_install() {
 }
 
 parse_args "$@"
+setup_log
 apply_pairings
 # Before validate_flags: checking that a private key exists means reading a
 # root-only path, which needs the escalation helper already in place.
