@@ -2,8 +2,8 @@ replicaCount: 3
 
 image:
   repository: ghcr.io/mosaico-labs/mosaicod
-  tag: "0.7.0"
-  digest: sha256:af88eb332254bc76838579c4c150ecc10054855e73eb428dad4d3a9bf7a99edd
+  tag: "0.9.0"
+  digest: sha256:f3b3130d3a36edfcd1930a657fbdc159871cf7bc15ed2a476ee8494d3652006e
 
 existingSecret: ""
 
@@ -27,6 +27,10 @@ config: |
   format = "plain"
 
 cleanup:
+  schedule: "@daily"
+  resources: {}
+
+storeOptimizer:
   schedule: "@daily"
   resources: {}
 
