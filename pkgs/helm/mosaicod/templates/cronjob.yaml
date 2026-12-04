@@ -1,25 +1,28 @@
+{{- range $name, $job := dict "cleanup" .Values.cleanup "store-optimizer" .Values.storeOptimizer }}
+---
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: {{ .Release.Name | trunc 44 }}-cleanup
+  name: {{ $.Release.Name | trunc (int (sub 51 (len $name))) }}-{{ $name }}
   labels:
-    {{- include "mosaicod.labels" . | nindent 4 }}
-    app.kubernetes.io/component: cleanup
+    {{- include "mosaicod.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
 spec:
-  schedule: {{ .Values.cleanup.schedule | quote }}
+  schedule: {{ $job.schedule | quote }}
   concurrencyPolicy: Forbid
   jobTemplate:
     spec:
       template:
         metadata:
           labels:
-            {{- include "mosaicod.labels" . | nindent 12 }}
-            app.kubernetes.io/component: cleanup
+            {{- include "mosaicod.labels" $ | nindent 12 }}
+            app.kubernetes.io/component: {{ $name }}
         spec:
           restartPolicy: OnFailure
-          {{- include "mosaicod.podSpec" . | nindent 10 }}
+          {{- include "mosaicod.podSpec" $ | nindent 10 }}
           containers:
             - name: mosaicod
-              {{- include "mosaicod.container" . | nindent 14 }}
-              args: [cleanup, --time-interval=0]
-              {{- pick .Values.cleanup "resources" | toYaml | nindent 14 }}
+              {{- include "mosaicod.container" $ | nindent 14 }}
+              args: [{{ $name }}, --time-interval=0]
+              {{- pick $job "resources" | toYaml | nindent 14 }}
+{{- end }}
