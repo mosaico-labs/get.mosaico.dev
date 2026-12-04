@@ -5,8 +5,9 @@ set -e
 # The macOS counterpart of install.sh, reached through the platform bootstrap at
 # https://get.mosaico.dev. It installs mosaicod (the Mosaico daemon) as a Podman
 # container, together with an embedded PostgreSQL instance in a second container
-# (or, if you already run PostgreSQL, pointed at that instead) and, unless
-# --no-cleanup is given, the data retention routine in a third one
+# (or, if you already run PostgreSQL, pointed at that instead) and, each in a
+# container of its own, the data retention routine and the store optimizer,
+# unless --no-cleanup or --no-optimizer is given.
 #
 # In particular:
 #
@@ -204,6 +205,15 @@ set -e
 # flag removes one left by an earlier run.
 # See https://docs.mosaico.dev/config/cleanup
 #
+# --no-optimizer
+# Turns off the store optimizer, which rewrites a topic's small chunks into fewer,
+# larger ones. Like the cleanup it runs by default and is a mosaicod subcommand of
+# its own, from 0.7 on: declining it means no mosaico-store-optimizer container is
+# created, and re-running the installer with this flag removes one left by an
+# earlier run. mosaicod 0.6 has no optimizer, so it is never installed with that
+# version.
+# See https://docs.mosaico.dev/daemon/store_optimizer
+#
 # --cleanup-retention <DURATION>
 # How long obsolete files are kept, for example 7d or 30d. Becomes
 # --retention-duration on the cleanup container; omitted when not given, so that
@@ -304,8 +314,8 @@ TLS_DIR="$SECRETS_DIR/tls"
 TLS_CERT_IN_CONTAINER="/certs/cert.pem"
 TLS_KEY_IN_CONTAINER="/certs/key.pem"
 # Pinned: the generated command lines and environment keys belong to one mosaicod
-# release. Change this together with the flags in run_mosaicod, run_cleanup and
-# the keys in write_secrets, never independently.
+# release. Change this together with the flags in run_mosaicod, run_cleanup,
+# run_optimizer and the keys in write_secrets, never independently.
 DEFAULT_MOSAICO_VERSION="latest"
 MOSAICO_VERSION="${MOSAICO_VERSION:-$DEFAULT_MOSAICO_VERSION}"
 # The oldest release this installer can set up, checked against --version. Kept
@@ -323,6 +333,7 @@ DEFAULT_MOSAICOD_HOST="127.0.0.1"
 MOSAICOD_CONTAINER="mosaicod"
 POSTGRES_CONTAINER="mosaico-postgres"
 CLEANUP_CONTAINER="mosaico-cleanup"
+OPTIMIZER_CONTAINER="mosaico-store-optimizer"
 PODMAN_NETWORK="mosaico"
 POSTGRES_VOLUME="mosaico-postgres-data"
 # A machine of Mosaico's own, so that stopping or removing it cannot disturb
@@ -354,6 +365,10 @@ CLEANUP_DOCS_URL="https://docs.mosaico.dev/config/cleanup"
 # A container created with --restart=always would then be restarted forever, so an
 # interval has to be supplied.
 CLEANUP_DEFAULT_INTERVAL_SECONDS="86400"
+OPTIMIZER_DOCS_URL="https://docs.mosaico.dev/daemon/store_optimizer"
+# The same holds for `mosaicod store-optimizer`, which is otherwise left to
+# mosaicod's own defaults.
+OPTIMIZER_INTERVAL_SECONDS="86400"
 PLATFORM=""
 LOG_FILE="/tmp/mosaico-install-macos-$(id -u).log"
 : > "$LOG_FILE" 2>/dev/null || LOG_FILE="$(mktemp -t mosaico-install-macos)"
@@ -494,6 +509,7 @@ API_KEY=0;                    API_KEY_SET=0
 CLEANUP=1;                    CLEANUP_SET=0
 CLEANUP_RETENTION="";         CLEANUP_RETENTION_SET=0
 CLEANUP_INTERVAL="";          CLEANUP_INTERVAL_SET=0
+OPTIMIZER=1;                  OPTIMIZER_SET=0
 SDK=0;                        SDK_SET=0
 
 usage() {
@@ -574,6 +590,11 @@ usage() {
 	                                  How often cleanup runs
 	                                  Both fall back to the mosaicod defaults:
 	                                  $CLEANUP_DOCS_URL
+
+	Store optimizer options:
+	      --no-optimizer              Do not run the store optimizer
+	                                  (default: it runs daily)
+	                                  $OPTIMIZER_DOCS_URL
 
 	SDK options:
 	      --sdk                       Install the $SDK_PACKAGE Python SDK into a
@@ -723,6 +744,7 @@ parse_args() {
 			--api-key=*|--generate-api-key=*) API_KEY="$(to_bool "${1#*=}")"; API_KEY_SET=1 ;;
 
 			--no-cleanup|--disable-cleanup) CLEANUP=0; CLEANUP_SET=1 ;;
+			--no-optimizer) OPTIMIZER=0; OPTIMIZER_SET=1 ;;
 
 			--sdk|--install-sdk) SDK=1; SDK_SET=1 ;;
 			--sdk=*|--install-sdk=*) SDK="$(to_bool "${1#*=}")"; SDK_SET=1 ;;
@@ -801,6 +823,13 @@ apply_pairings() {
 		if [ "$CLEANUP_RETENTION_SET" -eq 1 ] || [ "$CLEANUP_INTERVAL_SET" -eq 1 ]; then
 			warn "--no-cleanup given; --cleanup-retention and --cleanup-time-interval are ignored."
 		fi
+	fi
+
+	# 0.6 has no store-optimizer subcommand.
+	if [ "$OPTIMIZER" -eq 1 ] && [ "$(version_major_minor "$MOSAICO_VERSION")" = "0 6" ]; then
+		OPTIMIZER=0
+		OPTIMIZER_SET=1
+		info "mosaicod $MOSAICO_VERSION has no store optimizer; it is not installed."
 	fi
 }
 
@@ -1317,8 +1346,8 @@ configure_interactive() {
 		fi
 	fi
 
-	# --- [5/6] Retention ---
-	section "[5/6] Data Retention & Cleanup"
+	# --- [5/6] Retention & optimization ---
+	section "[5/6] Data Retention & Optimization"
 	if [ "$CLEANUP_SET" -eq 0 ]; then
 		echo "  The cleanup routine prunes obsolete dataset frames and runs by default,"
 		echo "  with mosaicod's own settings, documented at:"
@@ -1342,6 +1371,17 @@ configure_interactive() {
 		[ "$CLEANUP_INTERVAL_SET" -eq 1 ] || CLEANUP_INTERVAL="$(ask_required \
 			"How often should the cleanup run (e.g., 1d, 7d, 30d)" is_valid_duration \
 			"Use a number followed by h, d, w or m (e.g. 7d).")"
+	fi
+	if [ "$OPTIMIZER_SET" -eq 0 ]; then
+		echo
+		echo "  The store optimizer merges small dataset chunks into larger ones and"
+		echo "  runs daily by default:"
+		echo "  ${BRAND}$OPTIMIZER_DOCS_URL${RESET}"
+		if ask_yn "Disable the store optimizer?" "n"; then
+			OPTIMIZER=0
+		else
+			OPTIMIZER=1
+		fi
 	fi
 
 	# --- [6/6] Python SDK ---
@@ -1437,6 +1477,11 @@ print_summary() {
 		echo "  - Cleanup Routine : Enabled in the $CLEANUP_CONTAINER container ($(cleanup_summary))"
 	else
 		echo "  - Cleanup Routine : Disabled (no cleanup container)"
+	fi
+	if [ "$OPTIMIZER" -eq 1 ]; then
+		echo "  - Store Optimizer : Enabled in the $OPTIMIZER_CONTAINER container (daily)"
+	else
+		echo "  - Store Optimizer : Disabled (no optimizer container)"
 	fi
 	if [ "$SDK" -eq 1 ]; then
 		echo "  - Python SDK      : $SDK_PACKAGE in a venv at $SDK_VENV"
@@ -1886,6 +1931,7 @@ PG_DB=$PG_DB"
 	CLEANUP=$(bool_str "$CLEANUP")
 	CLEANUP_RETENTION=$CLEANUP_RETENTION
 	CLEANUP_INTERVAL=$CLEANUP_INTERVAL
+	OPTIMIZER=$(bool_str "$OPTIMIZER")
 	SDK=$(bool_str "$SDK")
 	EOF
 	)
@@ -2098,14 +2144,9 @@ run_mosaicod() {
 	fi
 }
 
-# The cleanup routine is a separate process from 0.6 on. Same image, environment
-# file and store (it deletes frames from the store and reads the database to know
-# which ones), with no published port and no certificate.
+# The cleanup routine is a separate process from 0.6 on.
 run_cleanup() {
 	[ "$CLEANUP" -eq 1 ] || return 0
-
-	step_line "Creating the $CLEANUP_CONTAINER container"
-	recreate_container "$CLEANUP_CONTAINER"
 
 	_interval_seconds="$CLEANUP_DEFAULT_INTERVAL_SECONDS"
 	[ -n "$CLEANUP_INTERVAL" ] && _interval_seconds="$(duration_to_seconds "$CLEANUP_INTERVAL")"
@@ -2115,35 +2156,56 @@ run_cleanup() {
 	[ -n "$CLEANUP_RETENTION" ] && \
 		_cleanup_args="$_cleanup_args --retention-duration $(duration_to_seconds "$CLEANUP_RETENTION")"
 
-	_cleanup_mounts=""
-	[ "$STORE_BACKEND" = "fs" ] && _cleanup_mounts="-v '$FS_DIR':/data"
+	run_routine "$CLEANUP_CONTAINER" "$_cleanup_args"
+}
+
+# The store optimizer is a separate process too, from 0.7 on.
+run_optimizer() {
+	[ "$OPTIMIZER" -eq 1 ] || return 0
+	run_routine "$OPTIMIZER_CONTAINER" "store-optimizer --time-interval $OPTIMIZER_INTERVAL_SECONDS"
+}
+
+# run_routine <container> <args>
+# Same image, environment file and store as the daemon (a routine reads the
+# database to know which store files to touch), with no published port and no
+# certificate.
+run_routine() {
+	step_line "Creating the $1 container"
+	recreate_container "$1"
+
+	_routine_mounts=""
+	[ "$STORE_BACKEND" = "fs" ] && _routine_mounts="-v '$FS_DIR':/data"
 
 	_platform_arg=""
 	[ -n "$PLATFORM" ] && _platform_arg="--platform $PLATFORM"
 
 	run_cmd "$(podman_cmd) run -d \
-		--name $CLEANUP_CONTAINER \
+		--name $1 \
 		--network $PODMAN_NETWORK \
 		--restart=always \
 		--env-file '$MOSAICOD_ENV_FILE' \
-		$_cleanup_mounts $_platform_arg \
+		$_routine_mounts $_platform_arg \
 		$MOSAICOD_IMAGE_REPO:$MOSAICO_VERSION \
-		$_cleanup_args"
+		$2"
 }
 
-# A container left by an earlier run would keep pruning frames after --no-cleanup.
-drop_cleanup_container() {
-	[ "$CLEANUP" -eq 0 ] || return 0
+# A container left by an earlier run would keep going after it was turned off:
+# pruning frames after --no-cleanup, for one.
+drop_routine_containers() {
+	[ "$CLEANUP" -eq 1 ] || drop_container "$CLEANUP_CONTAINER"
+	[ "$OPTIMIZER" -eq 1 ] || drop_container "$OPTIMIZER_CONTAINER"
+}
 
+drop_container() {
 	if is_dry_run; then
-		echo "  ${DIM}(dry-run)${RESET} remove any cleanup container left from a previous run"
+		echo "  ${DIM}(dry-run)${RESET} remove any $1 container left from a previous run"
 		return 0
 	fi
 
-	container_exists "$CLEANUP_CONTAINER" || return 0
+	container_exists "$1" || return 0
 
-	step_line "Removing the cleanup container of the previous installation"
-	run_ignore_errors "$(podman_cmd) rm -f $CLEANUP_CONTAINER"
+	step_line "Removing the $1 container of the previous installation"
+	run_ignore_errors "$(podman_cmd) rm -f $1"
 }
 
 # A key is a database row, so only mosaicod can mint one: this cannot happen while
@@ -2275,6 +2337,9 @@ install_launch_agent() {
 	_start_cleanup=""
 	[ "$CLEANUP" -eq 1 ] && \
 		_start_cleanup="\"\$PODMAN\" --connection \"\$CONNECTION\" start $CLEANUP_CONTAINER >/dev/null 2>&1 || true"
+	_start_optimizer=""
+	[ "$OPTIMIZER" -eq 1 ] && \
+		_start_optimizer="\"\$PODMAN\" --connection \"\$CONNECTION\" start $OPTIMIZER_CONTAINER >/dev/null 2>&1 || true"
 
 	# Absolute podman path: launchd gives its jobs a minimal PATH with neither
 	# /opt/homebrew/bin nor /usr/local/bin in it.
@@ -2305,6 +2370,7 @@ install_launch_agent() {
 	sleep 5
 	"\$PODMAN" --connection "\$CONNECTION" start $MOSAICOD_CONTAINER >/dev/null 2>&1 || true
 	$_start_cleanup
+	$_start_optimizer
 	EOF
 	# An absolute mode, not +x: `cat >` creates the file according to the current
 	# umask, which +x would only add the execute bit on top of.
@@ -2479,6 +2545,7 @@ do_uninstall() {
 
 	# Only reachable while the machine is running; when it is not, the containers are
 	# not running either.
+	run_ignore_errors "$(podman_cmd) rm -f $OPTIMIZER_CONTAINER"
 	run_ignore_errors "$(podman_cmd) rm -f $CLEANUP_CONTAINER"
 	run_ignore_errors "$(podman_cmd) rm -f $MOSAICOD_CONTAINER"
 	run_ignore_errors "$(podman_cmd) rm -f $POSTGRES_CONTAINER"
@@ -2589,6 +2656,13 @@ print_success() {
 		echo "  ${BRAND}$CLEANUP_DOCS_URL${RESET}"
 	fi
 
+	if [ "$OPTIMIZER" -eq 1 ]; then
+		echo
+		echo "  Store optimizer enabled: it runs daily."
+		echo "  ${DIM}It runs in its own container, $OPTIMIZER_CONTAINER.${RESET}"
+		echo "  ${BRAND}$OPTIMIZER_DOCS_URL${RESET}"
+	fi
+
 	if [ "$SDK" -eq 1 ]; then
 		echo
 		echo "  Python SDK ($SDK_PACKAGE) installed in $SDK_VENV:"
@@ -2666,14 +2740,15 @@ do_install() {
 	pull_images
 	ensure_network
 	drop_embedded_postgres
-	drop_cleanup_container
+	drop_routine_containers
 	run_postgres
 	wait_for_postgres
 	check_external_postgres
 	run_mosaicod
-	# After the daemon: it creates the schema on first start, and a cleanup that runs
+	# After the daemon: it creates the schema on first start, and a routine that runs
 	# before that fails on a missing table.
 	run_cleanup
+	run_optimizer
 	create_master_api_key
 	install_cli_wrapper
 	install_mosaicoctl
