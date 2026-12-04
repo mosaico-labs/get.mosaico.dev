@@ -1,14 +1,14 @@
 # Maintainer: aarto <aarto@aur.archlinux.org>
 pkgbase=mosaico
 pkgname=(mosaico mosaicod python-mosaicolabs)
-pkgver=0.7.0
-pkgrel=3
+pkgver=0.9.0
+pkgrel=1
 pkgdesc='The data platform for robotics and physical AI.'
 url='https://mosaico.dev/'
 license=('Apache-2.0')
 arch=('x86_64' 'aarch64')
 options=(!lto)
-makedepends=(cargo git python-build python-installer python-poetry-core)
+makedepends=(cargo git python-build python-installer python-uv-build)
 source=(
     "git+https://github.com/mosaico-labs/mosaico.git#tag=v$pkgver"
     mosaicod.sysusers
@@ -21,7 +21,7 @@ source=(
     mosaico-store-optimizer.timer
     mosaico-sandbox.conf
 )
-b2sums=('18701d43b7473cf7908744c912174540e79162bbbe549e7846b2cea11ccfcae6f40dd0cba3f7b0b94e424a450b25e3fed8fd84328be9d10b23729c4f204fc9bd'
+b2sums=('16e96dc9b7a5c7ff6a34100fd1e604f83ea03b9927fb957e3346e7e987c066fd0d6ed1d2dc5461a519b33e0ac7a3bddc4dad1645bce8b7ef77eb0a27d8bacce9'
         '97b08f65139892c1243aff5cb439fa28226d7be7ce76009244efa0adea8f6e36b956462a29736135d7ad725068585d3de1801c1281cbd81772a4ba6c7574f852'
         'c71f6037b38963cd61f70acd832db0d8d1db25bd70d7674f820eabe59c1b7c400582d9d61c0ac23c2c4d7228a42c7e84ee9b45e08b708fc93418452004a8a5ae'
         'fd9bea9a796a83e5557229ef75875f763662edbfac12663c19fb11502b1670f54d355d29be9a4c498094e1dccff21f7dac11f09af4902c65f2e01208deacf50f'
@@ -36,8 +36,7 @@ prepare() {
     # mosaicod
     cd "${pkgbase}/mosaicod"
     export RUSTUP_TOOLCHAIN=stable
-    # TODO: Add back --locked
-    cargo fetch --target "$(rustc -vV | sed -n 's/host: //p')"
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
@@ -99,12 +98,11 @@ package_python-mosaicolabs() {
     optdepends=(
         'python-mcap-protobuf-support: MCAP bridge and its examples'
         'python-mujoco: MuJoCo visualization example'
+        'python-pyulog: ULog bridge'
         'python-scikit-learn: scikit-learn base classes in mosaicolabs.ml'
     )
 
     python -m installer --destdir="$pkgdir" "$pkgbase"/mosaico-sdk-py/dist/*.whl
-    # TODO: The next release removes it upstream
-    rm "$pkgdir/usr/bin/mosaicolabs.testing"
     install -Dm644 "$pkgbase/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
 
