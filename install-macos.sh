@@ -289,7 +289,7 @@ set -e
 #
 # ==============================================================================
 
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.1.1"
 
 # --- Configuration ---
 
@@ -355,8 +355,8 @@ CLEANUP_DOCS_URL="https://docs.mosaico.dev/config/cleanup"
 # interval has to be supplied.
 CLEANUP_DEFAULT_INTERVAL_SECONDS="86400"
 PLATFORM=""
-LOG_FILE="/tmp/mosaico-install-macos-$(id -u).log"
-: > "$LOG_FILE" 2>/dev/null || LOG_FILE="$(mktemp -t mosaico-install-macos)"
+# Set by setup_log, once the arguments are parsed.
+LOG_FILE=""
 
 UNINSTALL=0
 DRY_RUN="${DRY_RUN:-}"
@@ -1501,6 +1501,15 @@ local_addresses() {
 #
 # Nothing here runs as root: a command that would need privileges is a bug.
 
+# The log records every command run here, with its output. mktemp creates it 0600
+# under a name nobody can predict: a fixed path in /tmp can be created beforehand
+# by another local user, with permissions of their choosing, or be a symlink to a
+# file of yours. Called after parse_args, so that --help leaves nothing behind.
+setup_log() {
+	LOG_FILE="$(umask 077 && mktemp "${TMPDIR:-/tmp}/mosaico-install-macos.XXXXXX" 2>/dev/null)" ||
+		fatal "could not create a log file in ${TMPDIR:-/tmp}."
+}
+
 # The container commands are assembled over several lines, which leaves their
 # indentation inside the string. eval does not care, a dry run is meant to be read.
 squeeze() {
@@ -2625,6 +2634,8 @@ print_success() {
 	fi
 	echo
 	echo "  Documentation: ${BRAND}$DOCS_URL${RESET}"
+	# Named here because its path changes on every run.
+	echo "  ${DIM}Installation log: $LOG_FILE${RESET}"
 	echo
 }
 
@@ -2690,6 +2701,7 @@ do_install() {
 }
 
 parse_args "$@"
+setup_log
 check_macos
 apply_pairings
 validate_flags
