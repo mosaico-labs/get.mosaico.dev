@@ -6,9 +6,10 @@ set -e
 # installs mosaicod (the Mosaico daemon) using a system-level Podman container
 # supervised by systemd (via Quadlet), together with an embedded PostgreSQL
 # instance in a second container (or, if you already run PostgreSQL, pointed
-# at that instead) and, unless --no-cleanup is given, the data retention
-# routine in a third one: since mosaicod 0.6 that routine is a subcommand of
-# its own rather than part of the daemon.
+# at that instead) and, each in a container of its own, the data retention
+# routine and the store optimizer, unless --no-cleanup or --no-optimizer is
+# given: mosaicod runs both as subcommands of their own rather than as part of
+# the daemon, the cleanup since 0.6 and the optimizer since 0.7.
 #
 # Not meant for a production deployment: see https://docs.mosaico.dev for that.
 #
@@ -210,6 +211,14 @@ set -e
 # installer with this flag removes one left by an earlier run.
 # See https://docs.mosaico.dev/config/cleanup
 #
+# --no-optimizer
+# Turns off the store optimizer, which rewrites a topic's small chunks into fewer,
+# larger ones. Like the cleanup it runs by default and this is its only switch:
+# declining it means no mosaico-store-optimizer container is created, and
+# re-running the installer with this flag removes one left by an earlier run.
+# mosaicod 0.6 has no optimizer, so it is never installed with that version.
+# See https://docs.mosaico.dev/daemon/store_optimizer
+#
 # --sdk
 # Installs the mosaicolabs Python SDK into a virtual environment at /opt/mosaico,
 # created with the host's python3. Nothing is installed into the system
@@ -328,6 +337,10 @@ CLEANUP_DOCS_URL="https://docs.mosaico.dev/config/cleanup"
 # The supervised container below would then stay dead after every boot, so an
 # interval has to be supplied.
 CLEANUP_DEFAULT_INTERVAL_SECONDS="86400"
+OPTIMIZER_DOCS_URL="https://docs.mosaico.dev/daemon/store_optimizer"
+# The same holds for `mosaicod store-optimizer`, which is otherwise left to
+# mosaicod's own defaults.
+OPTIMIZER_INTERVAL_SECONDS="86400"
 LOG_FILE="/tmp/mosaico-install-$(id -u).log"
 : > "$LOG_FILE" 2>/dev/null || LOG_FILE="$(mktemp -t mosaico-install.XXXXXX)"
 
@@ -482,6 +495,7 @@ CLEANUP=1;                    CLEANUP_SET=0
 # see CLEANUP_DEFAULT_INTERVAL_SECONDS.
 CLEANUP_RETENTION="";         CLEANUP_RETENTION_SET=0
 CLEANUP_INTERVAL="";          CLEANUP_INTERVAL_SET=0
+OPTIMIZER=1;                  OPTIMIZER_SET=0
 SDK=0;                        SDK_SET=0
 
 usage() {
@@ -559,6 +573,11 @@ usage() {
 	                                  How often cleanup runs
 	                                  Both fall back to the mosaicod defaults:
 	                                  $CLEANUP_DOCS_URL
+
+	Store optimizer options:
+	      --no-optimizer              Do not run the store optimizer
+	                                  (default: it runs daily)
+	                                  $OPTIMIZER_DOCS_URL
 
 	SDK options:
 	      --sdk                       Install the $SDK_PACKAGE Python SDK into a
@@ -705,9 +724,10 @@ parse_args() {
 			--api-key|--generate-api-key) API_KEY=1; API_KEY_SET=1 ;;
 			--api-key=*|--generate-api-key=*) API_KEY="$(to_bool "${1#*=}")"; API_KEY_SET=1 ;;
 
-			# Only the opt-out exists: cleanup runs by default, so a flag asking for
-			# it would have nothing to turn on.
+			# Only the opt-outs exist: cleanup and the optimizer run by default, so a
+			# flag asking for either would have nothing to turn on.
 			--no-cleanup|--disable-cleanup) CLEANUP=0; CLEANUP_SET=1 ;;
+			--no-optimizer) OPTIMIZER=0; OPTIMIZER_SET=1 ;;
 
 			--sdk|--install-sdk) SDK=1; SDK_SET=1 ;;
 			--sdk=*|--install-sdk=*) SDK="$(to_bool "${1#*=}")"; SDK_SET=1 ;;
@@ -801,6 +821,13 @@ apply_pairings() {
 		if [ "$CLEANUP_RETENTION_SET" -eq 1 ] || [ "$CLEANUP_INTERVAL_SET" -eq 1 ]; then
 			warn "--no-cleanup given; --cleanup-retention and --cleanup-time-interval are ignored."
 		fi
+	fi
+
+	# 0.6 has no store-optimizer subcommand.
+	if [ "$OPTIMIZER" -eq 1 ] && [ "$(version_major_minor "$MOSAICO_VERSION")" = "0 6" ]; then
+		OPTIMIZER=0
+		OPTIMIZER_SET=1
+		info "mosaicod $MOSAICO_VERSION has no store optimizer; it is not installed."
 	fi
 }
 
@@ -1358,11 +1385,11 @@ configure_interactive() {
 		fi
 	fi
 
-	# --- [5/6] Retention ---
+	# --- [5/6] Retention & optimization ---
 	#
 	# Cleanup is on unless the user says otherwise, so the first prompt is the
 	# opt-out and the values are only asked for once it is kept.
-	section "[5/6] Data Retention & Cleanup"
+	section "[5/6] Data Retention & Optimization"
 	if [ "$CLEANUP_SET" -eq 0 ]; then
 		echo "  The cleanup routine prunes obsolete dataset frames and runs by default,"
 		echo "  with mosaicod's own settings, documented at:"
@@ -1389,6 +1416,17 @@ configure_interactive() {
 		[ "$CLEANUP_INTERVAL_SET" -eq 1 ] || CLEANUP_INTERVAL="$(ask_required \
 			"How often should the cleanup run (e.g., 1d, 7d, 30d)" is_valid_duration \
 			"Use a number followed by h, d, w or m (e.g. 7d).")"
+	fi
+	if [ "$OPTIMIZER_SET" -eq 0 ]; then
+		echo
+		echo "  The store optimizer merges small dataset chunks into larger ones and"
+		echo "  runs daily by default:"
+		echo "  ${BRAND}$OPTIMIZER_DOCS_URL${RESET}"
+		if ask_yn "Disable the store optimizer?" "n"; then
+			OPTIMIZER=0
+		else
+			OPTIMIZER=1
+		fi
 	fi
 
 	# --- [6/6] Python SDK ---
@@ -1487,6 +1525,11 @@ print_summary() {
 		echo "  - Cleanup Routine : Enabled in the mosaico-cleanup container ($(cleanup_summary))"
 	else
 		echo "  - Cleanup Routine : Disabled (no cleanup container)"
+	fi
+	if [ "$OPTIMIZER" -eq 1 ]; then
+		echo "  - Store Optimizer : Enabled in the mosaico-store-optimizer container (daily)"
+	else
+		echo "  - Store Optimizer : Disabled (no optimizer container)"
 	fi
 	if [ "$SDK" -eq 1 ]; then
 		echo "  - Python SDK      : $SDK_PACKAGE in a venv at $SDK_VENV"
@@ -2059,6 +2102,7 @@ PG_DB=$PG_DB"
 	CLEANUP=$(bool_str "$CLEANUP")
 	CLEANUP_RETENTION=$CLEANUP_RETENTION
 	CLEANUP_INTERVAL=$CLEANUP_INTERVAL
+	OPTIMIZER=$(bool_str "$OPTIMIZER")
 	SDK=$(bool_str "$SDK")
 	EOF
 }
@@ -2149,11 +2193,10 @@ Requires=mosaico-postgres.service"
 	EOF
 
 	write_cleanup_quadlet
+	write_optimizer_quadlet
 }
 
-# The cleanup routine is a separate process from 0.6 on. Same image, environment
-# file and store (it deletes frames from the store and reads the database to know
-# which ones), with no port and no certificate.
+# The cleanup routine is a separate process from 0.6 on.
 write_cleanup_quadlet() {
 	[ "$CLEANUP" -eq 1 ] || return 0
 
@@ -2165,34 +2208,48 @@ write_cleanup_quadlet() {
 	[ -n "$CLEANUP_RETENTION" ] && \
 		_cleanup_args="$_cleanup_args --retention-duration $(duration_to_seconds "$CLEANUP_RETENTION")"
 
-	_cleanup_container="[Container]
-Exec=$_cleanup_args
+	write_routine_quadlet mosaico-cleanup "Mosaico store cleanup" "$_cleanup_args"
+}
+
+# The store optimizer is a separate process too, from 0.7 on.
+write_optimizer_quadlet() {
+	[ "$OPTIMIZER" -eq 1 ] || return 0
+	write_routine_quadlet mosaico-store-optimizer "Mosaico store optimizer" \
+		"store-optimizer --time-interval $OPTIMIZER_INTERVAL_SECONDS"
+}
+
+# write_routine_quadlet <name> <description> <exec>
+# Same image, environment file and store as the daemon (a routine reads the
+# database to know which store files to touch), with no port and no certificate.
+write_routine_quadlet() {
+	_routine_container="[Container]
+Exec=$3
 Image=$MOSAICOD_IMAGE_REPO:$MOSAICO_VERSION
-ContainerName=mosaico-cleanup
+ContainerName=$1
 Network=mosaico.network
 EnvironmentFile=$MOSAICOD_ENV_FILE"
 
 	if [ "$STORE_BACKEND" = "fs" ]; then
-		_cleanup_container="$_cleanup_container
+		_routine_container="$_routine_container
 Volume=$FS_DIR:/data:Z"
 	fi
 
 	# After the daemon but not requiring it: mosaicod creates the schema on first
-	# start, and a cleanup that runs before that fails on a missing table. The
+	# start, and a routine that runs before that fails on a missing table. The
 	# database it does require, for the same reason the daemon does.
-	_cleanup_unit="[Unit]
-Description=Mosaico store cleanup
+	_routine_unit="[Unit]
+Description=$2
 After=mosaicod.service"
 	if [ "$PG_MODE" = "embedded" ]; then
-		_cleanup_unit="$_cleanup_unit
+		_routine_unit="$_routine_unit
 After=mosaico-postgres.service
 Requires=mosaico-postgres.service"
 	fi
 
-	as_root "cat > $QUADLET_DIR/mosaico-cleanup.container" <<-EOF
-	$_cleanup_unit
+	as_root "cat > $QUADLET_DIR/$1.container" <<-EOF
+	$_routine_unit
 
-	$_cleanup_container
+	$_routine_container
 
 	[Service]
 	Restart=on-failure
@@ -2202,22 +2259,26 @@ Requires=mosaico-postgres.service"
 	EOF
 }
 
-# A unit left in $QUADLET_DIR would keep pruning frames after --no-cleanup.
-drop_cleanup_unit() {
-	[ "$CLEANUP" -eq 0 ] || return 0
+# A unit left in $QUADLET_DIR by an earlier run would keep going after it was
+# turned off: pruning frames after --no-cleanup, for one.
+drop_routine_units() {
+	[ "$CLEANUP" -eq 1 ] || drop_unit mosaico-cleanup
+	[ "$OPTIMIZER" -eq 1 ] || drop_unit mosaico-store-optimizer
+}
 
+drop_unit() {
 	if is_dry_run; then
-		echo "  ${DIM}(dry-run)${RESET} remove any cleanup unit left from a previous run"
+		echo "  ${DIM}(dry-run)${RESET} remove any $1 unit left from a previous run"
 		return 0
 	fi
 
-	as_root_capture "test -f $QUADLET_DIR/mosaico-cleanup.container && echo yes" \
+	as_root_capture "test -f $QUADLET_DIR/$1.container && echo yes" \
 		| grep -q '^yes$' || return 0
 
-	step_line "Removing the cleanup container of the previous installation"
-	as_root_ignore_errors "systemctl stop mosaico-cleanup.service"
-	as_root_ignore_errors "podman rm -f mosaico-cleanup"
-	as_root_ignore_errors "rm -f $QUADLET_DIR/mosaico-cleanup.container"
+	step_line "Removing the $1 container of the previous installation"
+	as_root_ignore_errors "systemctl stop $1.service"
+	as_root_ignore_errors "podman rm -f $1"
+	as_root_ignore_errors "rm -f $QUADLET_DIR/$1.container"
 }
 
 # Makes `mosaicod ...` behave like a native binary: it forwards into the container
@@ -2481,9 +2542,9 @@ start_mosaicod() {
 
 # Started here rather than left to the next boot, so a misconfiguration shows up
 # during the installation.
-start_cleanup() {
-	[ "$CLEANUP" -eq 1 ] || return 0
-	start_service "mosaico-cleanup.service"
+start_routines() {
+	[ "$CLEANUP" -eq 0 ] || start_service "mosaico-cleanup.service"
+	[ "$OPTIMIZER" -eq 0 ] || start_service "mosaico-store-optimizer.service"
 }
 
 # A key is a database row, so only mosaicod can mint one: this cannot happen while
@@ -2589,13 +2650,15 @@ do_uninstall() {
 		if [ -n "$recorded" ]; then PG_DB="$recorded"; fi
 	fi
 
+	as_root_ignore_errors "systemctl stop mosaico-store-optimizer.service"
 	as_root_ignore_errors "systemctl stop mosaico-cleanup.service"
 	as_root_ignore_errors "systemctl stop mosaicod.service"
 	as_root_ignore_errors "systemctl stop mosaico-postgres.service"
+	as_root_ignore_errors "podman rm -f mosaico-store-optimizer"
 	as_root_ignore_errors "podman rm -f mosaico-cleanup"
 	as_root_ignore_errors "podman rm -f mosaicod"
 	as_root_ignore_errors "podman rm -f mosaico-postgres"
-	as_root_ignore_errors "rm -f $QUADLET_DIR/mosaico-postgres.container $QUADLET_DIR/mosaicod.container $QUADLET_DIR/mosaico-cleanup.container $QUADLET_DIR/mosaico.network"
+	as_root_ignore_errors "rm -f $QUADLET_DIR/mosaico-postgres.container $QUADLET_DIR/mosaicod.container $QUADLET_DIR/mosaico-cleanup.container $QUADLET_DIR/mosaico-store-optimizer.container $QUADLET_DIR/mosaico.network"
 	as_root_ignore_errors "systemctl daemon-reload"
 	as_root_ignore_errors "rm -f $CLI_WRAPPER"
 	# The hook only restarts mosaicod.service, so it would fail on every renewal once
@@ -2716,6 +2779,13 @@ print_success() {
 		echo "  ${BRAND}$CLEANUP_DOCS_URL${RESET}"
 	fi
 
+	if [ "$OPTIMIZER" -eq 1 ]; then
+		echo
+		echo "  Store optimizer enabled: it runs daily."
+		echo "  ${DIM}It runs in its own container, supervised as mosaico-store-optimizer.service.${RESET}"
+		echo "  ${BRAND}$OPTIMIZER_DOCS_URL${RESET}"
+	fi
+
 	if [ "$SDK" -eq 1 ]; then
 		echo
 		echo "  Python SDK ($SDK_PACKAGE) installed in $SDK_VENV:"
@@ -2775,15 +2845,15 @@ do_install() {
 	install_tls_material
 	write_secrets
 	write_install_conf
-	# Before write_quadlets: a leftover database or cleanup unit has to be gone before
+	# Before write_quadlets: a leftover database or routine unit has to be gone before
 	# the new set is written and reloaded.
 	drop_embedded_postgres
-	drop_cleanup_unit
+	drop_routine_units
 	write_quadlets
 	install_cli_wrapper
 	prepare_database
 	start_mosaicod
-	start_cleanup
+	start_routines
 	create_master_api_key
 	# After the service exists: the hook restarts it.
 	install_renewal_hook
