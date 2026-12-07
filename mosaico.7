@@ -211,6 +211,12 @@ values are flags on \fImosaico-cleanup.container\fR: \fB--time-interval\fR and
 with \fB--no-cleanup\fR to remove the container altogether. The values are
 documented at https://docs.mosaico.dev/config/cleanup.
 .PP
+The store optimizer is a separate command as well, run once a day by
+\fImosaico-store-optimizer.container\fR and otherwise with mosaicod's defaults.
+Re-run the installer with \fB--no-optimizer\fR to remove it. It needs mosaicod
+0.7 or newer, and is documented at
+https://docs.mosaico.dev/daemon/store_optimizer.
+.PP
 The installer pins the image tag rather than letting it track \fIlatest\fR,
 because the generated command line and environment variables belong to one
 mosaicod release. Upgrade by re-running the installer with
