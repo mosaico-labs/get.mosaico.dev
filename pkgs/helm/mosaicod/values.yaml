@@ -30,6 +30,10 @@ cleanup:
   schedule: "@daily"
   resources: {}
 
+storeOptimizer:
+  schedule: "@daily"
+  resources: {}
+
 service:
   type: ClusterIP
 
