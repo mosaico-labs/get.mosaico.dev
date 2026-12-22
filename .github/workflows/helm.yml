@@ -1,0 +1,39 @@
+name: Helm
+
+on:
+  pull_request:
+    paths:
+      - "pkgs/helm/**"
+      - ".github/workflows/helm.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: "Lint the Helm chart"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: azure/setup-helm@v5.1.0
+        with:
+          version: v4.3.3
+          checksum-policy: required
+
+      # Without the values that the chart requires, Helm skips the templates
+      # that use them, so they are set here
+      - name: Lint
+        run: |
+          helm lint --strict pkgs/helm/mosaicod --values - <<'EOF'
+          existingSecret: mosaicod
+          config: |
+            [database]
+            url = "postgresql://postgres:5432/mosaico"
+
+            [store]
+            endpoint = "http://minio:9000"
+            bucket = "mosaico"
+          EOF
